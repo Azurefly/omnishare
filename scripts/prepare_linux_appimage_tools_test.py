@@ -306,6 +306,9 @@ class PreparationTests(unittest.TestCase):
     def test_four_pinned_assets_are_prepared_using_expected_tauri_cache_names(self):
         self.assertEqual([asset.name for asset in prepare.ASSETS], ["AppRun-x86_64", "linuxdeploy-07333c6-x86_64.AppImage",
                                                                    "linuxdeploy-plugin-appimage.AppImage", "runtime-x86_64"])
+        self.assertEqual(prepare.ASSETS[-2], prepare.Asset("linuxdeploy-plugin-appimage.AppImage",
+            "https://api.github.com/repos/linuxdeploy/linuxdeploy-plugin-appimage/releases/assets/817812036", 16529912,
+            "31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098"))
         self.assertEqual(prepare.ASSETS[-1], prepare.Asset("runtime-x86_64",
             "https://api.github.com/repos/AppImage/type2-runtime/releases/assets/657374641", 944632,
             "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46"))
