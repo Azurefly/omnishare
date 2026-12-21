@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -45,11 +46,12 @@ type state struct {
 }
 
 type Store struct {
-	mu         sync.RWMutex
-	path       string
-	dataDir    string
-	state      state
-	folderMode bool
+	mu            sync.RWMutex
+	path          string
+	dataDir       string
+	state         state
+	folderMode    bool
+	markdownDirty bool
 }
 
 func New(dataDir string) (*Store, error) {
@@ -91,6 +93,13 @@ func newJSONStore(dataDir, index string, folderMode bool, seed []byte) (*Store, 
 		s.rebuildAuditChainLocked()
 		if err := s.persistCandidate(s.state); err != nil {
 			return nil, err
+		}
+	}
+	if folderMode && loaded && !recovered {
+		// Older workspaces may contain unreferenced revisions or interrupted writes.
+		s.markdownDirty = true
+		if err := s.PruneMarkdown(); err != nil {
+			log.Printf("Markdown cleanup deferred: %v", err)
 		}
 	}
 	return s, nil
@@ -161,6 +170,7 @@ func (s *Store) initializeState() {
 func (s *Store) persistCandidate(candidate state) error {
 	candidate.SchemaVersion = currentStateSchema
 	if s.folderMode {
+		s.markdownDirty = true
 		var err error
 		candidate, err = s.writeMarkdownFiles(candidate)
 		if err != nil {
@@ -278,7 +288,15 @@ func (s *Store) mutate(apply func(*state) error) error {
 	if err := s.persistCandidate(candidate); err != nil {
 		return err
 	}
+	purged := s.folderMode && (len(candidate.Notes) < len(s.state.Notes) || len(candidate.Pads) < len(s.state.Pads))
 	s.state = candidate
+	if purged {
+		// A hard delete also retires the pre-delete recovery point. The new
+		// index is already durable; a cleanup error must not undo that commit.
+		if err := s.checkpointMarkdownLocked(); err != nil {
+			log.Printf("Markdown cleanup deferred: %v", err)
+		}
+	}
 	return nil
 }
 
@@ -425,6 +443,14 @@ func (s *Store) CreateNote(n model.QuickNote) error {
 	})
 }
 
+// The timestamp is also the compare-and-swap token for note edits.
+func nextNoteTimestamp(previous, now time.Time) time.Time {
+	if !now.After(previous) {
+		return previous.Add(time.Nanosecond)
+	}
+	return now
+}
+
 func (s *Store) UpdateNote(id string, apply func(*model.QuickNote) error) (result model.QuickNote, err error) {
 	err = s.mutate(func(st *state) error {
 		now := time.Now()
@@ -443,7 +469,7 @@ func (s *Store) UpdateNote(id string, apply func(*model.QuickNote) error) (resul
 			if err := ensureStateFolderChain(st, FolderKindNotes, folder, now); err != nil {
 				return err
 			}
-			st.Notes[i].UpdatedAt = now
+			st.Notes[i].UpdatedAt = nextNoteTimestamp(st.Notes[i].UpdatedAt, now)
 			appendAudit(st, "update", "note", id, "note updated", nil)
 			result = st.Notes[i]
 			return nil

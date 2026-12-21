@@ -19,10 +19,13 @@ func rawGet(t *testing.T, h http.Handler, path, token string) *httptest.Response
 	return w
 }
 
-func TestFreshLANReadsNeedNeitherKeyNorInitToken(t *testing.T) {
+func TestExplicitLANReadsNeedNeitherKeyNorInitToken(t *testing.T) {
 	s, h, cfg := newTestServer(t)
-	if cfg.AccessKeyEnabled() || !cfg.Get().AllowLAN {
+	if cfg.AccessKeyEnabled() || cfg.Get().AllowLAN || cfg.Get().ListenAddress != "127.0.0.1" {
 		t.Fatal("incorrect LAN defaults")
+	}
+	if err := cfg.ApplyRuntimeOverrides("0.0.0.0", "", ""); err != nil {
+		t.Fatal(err)
 	}
 	if s.InitToken() != "" || s.InitTokenPath() != "" {
 		t.Fatal("obsolete token exposed")

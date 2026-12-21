@@ -55,7 +55,7 @@ Set-Location backend
 go run ./cmd/omnishare --listen localhost --port 8081 --data-dir ..\data --no-browser
 ```
 
-打开[本机工作台](http://localhost:8081)。需要跨设备使用时，在可信局域网或 Tailscale 上配置可访问地址，再从工作台添加设备。访问密钥按设备配置。
+打开[本机工作台](http://localhost:8081)。从 rc.9 起，新安装默认仅本机访问，升级保留原配置。要跨设备使用，请在两台设备的设置中启用局域网，建议同时开启访问密钥保护。保存并重启服务后，在可信局域网或 Tailscale 上从工作台添加设备。
 
 ## 公开交付服务
 
@@ -67,6 +67,7 @@ go run ./cmd/omnishare --listen localhost --port 8081 --data-dir ..\data --no-br
 - [系统架构](docs/ARCHITECTURE.md)
 - [工作区旧版分享与备份](docs/SECURE_SHARING.md)
 - [Mac 安装、设备绑定与诊断](docs/MACOS.md)
+- [v1.0.1-rc.9 变更说明](docs/RELEASE_NOTES_v1.0.1-rc.9.md)
 - [v1.0.1-rc.8 变更说明](docs/RELEASE_NOTES_v1.0.1-rc.8.md)
 - [v1.0.1-rc.7 变更说明](docs/RELEASE_NOTES_v1.0.1-rc.7.md)
 - [v1.0.1-rc.6 变更说明](docs/RELEASE_NOTES_v1.0.1-rc.6.md)

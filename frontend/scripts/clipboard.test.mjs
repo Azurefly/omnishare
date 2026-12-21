@@ -206,7 +206,7 @@ test('late clipboard permission results cannot revive a dismissed preview', asyn
   assert.equal(requests.length, 0)
 })
 
-test('clipboard text and the serialized request both respect their size bounds', async () => {
+test('clipboard caps decoded text and preserves escaped text above the old JSON limit', async () => {
   const oversized = createApp({clipboard:{readText:async () => 'a'.repeat(256 * 1024 + 1)}})
   await oversized.app.readClipboardPreview()
   assert.equal(oversized.element('#clipboardDialog').open, false)
@@ -214,8 +214,10 @@ test('clipboard text and the serialized request both respect their size bounds',
   const escaped = createApp({clipboard:{readText:async () => '\u0001'.repeat(250 * 1024)}})
   await escaped.app.readClipboardPreview()
   await escaped.app.confirmClipboardSend()
-  assert.equal(escaped.requests.length, 0)
-  assert.match(escaped.element('#clipboardPreviewStatus').textContent, /编码后超过请求上限/)
+  const writes = escaped.requests.filter(r => r.init.method === 'POST')
+  assert.equal(writes.length, 1)
+  assert.ok(writes[0].init.body.length > 1024 * 1024)
+  assert.equal(JSON.parse(writes[0].init.body).content, '\u0001'.repeat(250 * 1024))
 })
 
 test('device links reject embedded credentials, tokens and non-origin destinations', () => {

@@ -9,6 +9,7 @@ type QuickNote struct {
 	ID              string     `json:"id"`
 	Content         string     `json:"content"`
 	ContentRedacted bool       `json:"content_redacted,omitempty"`
+	ContentPreview  bool       `json:"content_preview,omitempty"`
 	ContentType     string     `json:"content_type"`
 	Folder          string     `json:"folder,omitempty"`
 	Tags            []string   `json:"tags"`

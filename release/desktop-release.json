@@ -1,7 +1,7 @@
 {
-  "tag": "v1.0.1-rc.8",
-  "name": "OmniShare v1.0.1-rc.8 · 多供应商 AI 额度与跨设备查看",
-  "notes": "docs/RELEASE_NOTES_v1.0.1-rc.8.md",
+  "tag": "v1.0.1-rc.9",
+  "name": "OmniShare v1.0.1-rc.9 · 跨设备编辑与数据清理修复",
+  "notes": "docs/RELEASE_NOTES_v1.0.1-rc.9.md",
   "prerelease": true,
   "platforms": [
     "windows",
@@ -17,6 +17,6 @@
     "reason": "Candidate DMG uses ad-hoc signing. Apple notarization is pending.",
     "dmg_published": false
   },
-  "release_date": "2026-11-28",
+  "release_date": "2026-12-21",
   "publication_channel": "candidate"
 }

@@ -1637,7 +1637,7 @@ func (s *SQLiteStore) UpdateNote(id string, apply func(*model.QuickNote) error) 
 	if err := ensureFolderChainTx(tx, FolderKindNotes, n.Folder, now); err != nil {
 		return model.QuickNote{}, err
 	}
-	n.UpdatedAt = now
+	n.UpdatedAt = nextNoteTimestamp(n.UpdatedAt, now)
 
 	tagsJSON, _ := json.Marshal(n.Tags)
 	_, err = tx.Exec(`UPDATE quick_notes SET content = ?, content_redacted = ?, content_type = ?, folder = ?, tags = ?,

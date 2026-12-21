@@ -16,6 +16,7 @@ func TestOptionalProtectionAcceptsExactArbitraryKeys(t *testing.T) {
 				t.Fatal(err)
 			}
 			req := m.Get()
+			req.AllowLAN = true
 			req.AccessKeyEnabled = boolValue(true)
 			req.AccessKey = key
 			if err := m.Update(req); err != nil {

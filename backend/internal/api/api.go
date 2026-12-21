@@ -41,6 +41,9 @@ import (
 const (
 	Version                 = buildinfo.Version
 	maxJSONBody             = 1 << 20
+	maxNoteBytes            = 2 << 20
+	maxPadBytes             = 10 << 20
+	notePreviewBytes        = 2048
 	maxTTLSeconds           = 10 * 365 * 24 * 60 * 60
 	shareSessionDuration    = 30 * time.Minute
 	maxAuthEntries          = 4096
@@ -52,12 +55,16 @@ const (
 )
 
 type Server struct {
-	store    storage.Backend
-	cfg      *config.Manager
-	dataDir  string
-	started  time.Time
-	client   *http.Client
-	registry *discovery.Registry
+	store   storage.Backend
+	cfg     *config.Manager
+	dataDir string
+	started time.Time
+	// Saving network settings does not rebind the running HTTP listener.
+	listenAddress string
+	listenPort    int
+	lanEnabled    bool
+	client        *http.Client
+	registry      *discovery.Registry
 
 	ticketKey []byte
 	mu        sync.Mutex
@@ -181,8 +188,10 @@ func New(store storage.Backend, cfg *config.Manager, registries ...*discovery.Re
 			return http.ErrUseLastResponse
 		},
 	}
+	initial := cfg.Get()
 	server := &Server{
-		store: store, cfg: cfg, dataDir: cfg.Get().DataDir, started: time.Now(), client: client, registry: registry,
+		store: store, cfg: cfg, dataDir: initial.DataDir, started: time.Now(), client: client, registry: registry,
+		listenAddress: initial.ListenAddress, listenPort: initial.Port, lanEnabled: initial.AllowLAN,
 		ticketKey: key, auth: map[string]*authState{}, requestIP: map[string]int{}, shareIP: map[string]int{}, counted: map[string]time.Time{},
 		denied: map[string]*deniedBucket{}, deniedWindow: time.Minute,
 	}
@@ -688,8 +697,17 @@ func (s *Server) dashboard(w http.ResponseWriter, _ *http.Request) {
 	respond(w, http.StatusOK, 0, "success", s.store.Stats())
 }
 
+func (s *Server) publicConfig() any {
+	c := s.cfg.Public()
+	return struct {
+		model.PublicConfig
+		ActiveLAN       bool `json:"active_lan"`
+		RestartRequired bool `json:"network_restart_required"`
+	}{c, s.lanEnabled, c.AllowLAN != s.lanEnabled || c.ListenAddress != s.listenAddress || c.Port != s.listenPort}
+}
+
 func (s *Server) getConfig(w http.ResponseWriter, _ *http.Request) {
-	respond(w, http.StatusOK, 0, "success", s.cfg.Public())
+	respond(w, http.StatusOK, 0, "success", s.publicConfig())
 }
 
 func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
@@ -707,7 +725,19 @@ func (s *Server) updateConfig(w http.ResponseWriter, r *http.Request) {
 	_ = s.store.AddAudit("config_update", "config", "", "configuration updated", map[string]interface{}{
 		"source_ip": clientIP(r), "node_name_changed": current.NodeName != s.cfg.Get().NodeName, "lan_enabled": s.cfg.Get().AllowLAN,
 	})
-	respond(w, http.StatusOK, 0, "configuration saved; network changes require restart", s.cfg.Public())
+	respond(w, http.StatusOK, 0, "configuration saved; network changes require restart", s.publicConfig())
+}
+
+func previewNote(n *model.QuickNote) {
+	end := notePreviewBytes
+	if len(n.Content) <= end {
+		return
+	}
+	for !utf8.RuneStart(n.Content[end]) {
+		end--
+	}
+	n.Content = n.Content[:end]
+	n.ContentPreview = true
 }
 
 func (s *Server) listNotes(w http.ResponseWriter, r *http.Request) {
@@ -717,10 +747,13 @@ func (s *Server) listNotes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items := s.store.ListNotesInFolder(r.URL.Query().Get("q"), r.URL.Query().Get("tag"), folder, recursive)
+	preview := r.URL.Query().Get("preview") == "1"
 	for i := range items {
 		if items[i].IsBurnAfterRead || items[i].MaxReadCount > 0 {
 			items[i].Content = ""
 			items[i].ContentRedacted = true
+		} else if preview {
+			previewNote(&items[i])
 		}
 	}
 	respondPage(w, r, items)
@@ -737,17 +770,12 @@ func (s *Server) createNote(w http.ResponseWriter, r *http.Request) {
 		MaxReadCount    int      `json:"max_read_count"`
 		TTLSeconds      int64    `json:"ttl_seconds"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		respond(w, http.StatusBadRequest, 400, err.Error(), nil)
+	if !decodeWritingRequest(w, r, &req) || !validWritingSize(w, req.Content, maxNoteBytes) {
 		return
 	}
 	req.Content = strings.TrimSpace(req.Content)
 	if req.Content == "" {
 		respond(w, http.StatusBadRequest, 400, "content is required", nil)
-		return
-	}
-	if len([]byte(req.Content)) > 2*1024*1024 {
-		respond(w, http.StatusRequestEntityTooLarge, 413, "note is too large", nil)
 		return
 	}
 	if req.MaxReadCount < 0 || req.MaxReadCount > 1_000_000 {
@@ -802,23 +830,28 @@ func (s *Server) manageNote(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) updateNote(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Content         *string   `json:"content"`
-		Folder          *string   `json:"folder"`
-		Tags            *[]string `json:"tags"`
-		Pinned          *bool     `json:"pinned"`
-		IsBurnAfterRead *bool     `json:"is_burn_after_read"`
-		MaxReadCount    *int      `json:"max_read_count"`
-		TTLSeconds      *int64    `json:"ttl_seconds"`
+		ExpectedUpdatedAt *time.Time `json:"expected_updated_at"`
+		Content           *string    `json:"content"`
+		Folder            *string    `json:"folder"`
+		Tags              *[]string  `json:"tags"`
+		Pinned            *bool      `json:"pinned"`
+		IsBurnAfterRead   *bool      `json:"is_burn_after_read"`
+		MaxReadCount      *int       `json:"max_read_count"`
+		TTLSeconds        *int64     `json:"ttl_seconds"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		respond(w, http.StatusBadRequest, 400, err.Error(), nil)
+	if !decodeWritingRequest(w, r, &req) || (req.Content != nil && !validWritingSize(w, *req.Content, maxNoteBytes)) {
+		return
+	}
+	if req.ExpectedUpdatedAt == nil {
+		respond(w, http.StatusPreconditionRequired, 428, "缺少随手记版本，请升级后重新打开编辑器", nil)
 		return
 	}
 	updated, err := s.store.UpdateNote(r.PathValue("id"), func(n *model.QuickNote) error {
+		// Both stores invoke this callback inside the write transaction.
+		if !n.UpdatedAt.Equal(*req.ExpectedUpdatedAt) {
+			return storage.ErrVersionConflict
+		}
 		if req.Content != nil {
-			if len([]byte(*req.Content)) > 2*1024*1024 {
-				return errors.New("note is too large")
-			}
 			n.Content = *req.Content
 			n.ContentType = detectContentType(*req.Content)
 		}
@@ -853,6 +886,10 @@ func (s *Server) updateNote(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if errors.Is(err, storage.ErrVersionConflict) {
+		respond(w, http.StatusConflict, 409, "随手记已在其他位置更新，当前输入已保留，可另存副本", nil)
+		return
+	}
 	if errors.Is(err, storage.ErrNotFound) {
 		respond(w, http.StatusNotFound, 404, "note not found", nil)
 		return
@@ -1270,13 +1307,12 @@ func (s *Server) listPads(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createPad(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Title, Content, Folder string }
-	if err := decodeJSON(r, &req); err != nil {
-		respond(w, http.StatusBadRequest, 400, err.Error(), nil)
+	if !decodeWritingRequest(w, r, &req) || !validWritingSize(w, req.Content, maxPadBytes) {
 		return
 	}
 	req.Title = strings.TrimSpace(req.Title)
-	if req.Title == "" || len([]rune(req.Title)) > 200 || len([]byte(req.Content)) > 10*1024*1024 {
-		respond(w, http.StatusBadRequest, 400, "invalid document title or content size", nil)
+	if req.Title == "" || len([]rune(req.Title)) > 200 {
+		respond(w, http.StatusBadRequest, 400, "invalid document title", nil)
 		return
 	}
 	folder, err := storage.NormalizeFolderPath(req.Folder)
@@ -1308,12 +1344,7 @@ func (s *Server) updatePad(w http.ResponseWriter, r *http.Request) {
 		Folder         *string `json:"folder"`
 		Version        int
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		respond(w, http.StatusBadRequest, 400, err.Error(), nil)
-		return
-	}
-	if len([]byte(req.Content)) > 10*1024*1024 {
-		respond(w, http.StatusRequestEntityTooLarge, 413, "document is too large", nil)
+	if !decodeWritingRequest(w, r, &req) || !validWritingSize(w, req.Content, maxPadBytes) {
 		return
 	}
 	p, err := s.store.UpdatePadWithFolder(r.PathValue("id"), req.Title, req.Content, req.Folder, req.Version)
@@ -2443,8 +2474,56 @@ func normalizeTags(tags []string) []string {
 	return out
 }
 
+// A single decoded byte can occupy six bytes in JSON (for example, \u003c).
+// Apply the same wire limit at the proxy, signature check and request decoder.
+func writingBodyLimit(method, path string) int {
+	route, ok := strings.CutPrefix(path, "/api/v1/")
+	if !ok {
+		return maxJSONBody
+	}
+	resource, id, hasID := strings.Cut(route, "/")
+	create := method == http.MethodPost && !hasID
+	update := method == http.MethodPut && id != "" && !strings.Contains(id, "/")
+	if !create && !update {
+		return maxJSONBody
+	}
+	switch resource {
+	case "notes":
+		return 6*maxNoteBytes + maxJSONBody
+	case "pads":
+		return 6*maxPadBytes + maxJSONBody
+	}
+	return maxJSONBody
+}
+
+func decodeWritingRequest(w http.ResponseWriter, r *http.Request, target any) bool {
+	limit := writingBodyLimit(r.Method, r.URL.Path)
+	err := decodeOneJSON(http.MaxBytesReader(w, r.Body, int64(limit)), target)
+	if err == nil {
+		return true
+	}
+	var over *http.MaxBytesError
+	if errors.As(err, &over) {
+		respond(w, 413, 413, "请求过大，请缩短正文或精简附加信息", nil)
+	} else {
+		respond(w, 400, 400, err.Error(), nil)
+	}
+	return false
+}
+
+func validWritingSize(w http.ResponseWriter, content string, limit int) bool {
+	if len(content) <= limit {
+		return true
+	}
+	respond(w, 413, 413, fmt.Sprintf("正文超出 %d MiB 限制，请缩短后再保存", limit>>20), nil)
+	return false
+}
+
 func decodeJSON(r *http.Request, target interface{}) error {
-	reader := io.LimitReader(r.Body, maxJSONBody+1)
+	return decodeOneJSON(http.MaxBytesReader(nil, r.Body, maxJSONBody), target)
+}
+
+func decodeOneJSON(reader io.Reader, target any) error {
 	decoder := json.NewDecoder(reader)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
@@ -2467,8 +2546,7 @@ func respond(w http.ResponseWriter, status, code int, message string, data inter
 	_ = json.NewEncoder(w).Encode(model.APIResponse{Code: code, Message: message, Data: data})
 }
 
-func respondPage[T any](w http.ResponseWriter, r *http.Request, items []T) {
-	total := len(items)
+func pageBounds(r *http.Request) (int, int) {
 	limit := 100
 	offset := 0
 	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 500 {
@@ -2477,6 +2555,12 @@ func respondPage[T any](w http.ResponseWriter, r *http.Request, items []T) {
 	if n, err := strconv.Atoi(r.URL.Query().Get("offset")); err == nil && n >= 0 {
 		offset = n
 	}
+	return offset, limit
+}
+
+func respondPage[T any](w http.ResponseWriter, r *http.Request, items []T) {
+	total := len(items)
+	offset, limit := pageBounds(r)
 	if offset > total {
 		offset = total
 	}

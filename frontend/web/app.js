@@ -23,7 +23,7 @@ function sessionRemove(key) {
 }
 
 // Drop obsolete initialization tokens from old links and session storage.
-// They are never used as credentials in the LAN-first application.
+// They are never used as credentials.
 sessionRemove('omnishare.initToken')
 if (new URLSearchParams(location.search).has('init_token')) {
   const clean = new URL(location.href)
@@ -169,17 +169,20 @@ function workspacePath(path, method='GET') {
   return u.pathname + u.search
 }
 
-function acceptWorkspaceStatus(payload) {
+function acceptWorkspaceStatus(payload, path = "") {
   if (payload.workspace) {
     state.workspaceStatus = payload.workspace
-    const unavailable = payload.workspace.nodes.filter(n => !n.online || n.truncated)
+    const unavailable = payload.workspace.nodes.filter(n => !n.online)
+    const incomplete = payload.workspace.nodes.filter(n => n.truncated)
     const banner = $('#workspaceStatus')
-    if (banner) {
-      const text = unavailable.length
-        ? `部分设备暂不可用：${unavailable.map(n => n.name + (n.cached ? '（上次快照）' : '')).join('、')}；未取得的数据不计入当前统计。`
-        : `统一工作区 · ${payload.workspace.nodes.length} 台设备 · 新内容默认保存在当前设备`
+    const resource = path.split('?')[0].split('/').pop()
+    if (banner && (!resource || resource === state.activeTab || !banner.textContent.trim())) {
+      const warnings = []
+      if (unavailable.length) warnings.push(`部分设备暂不可用：${unavailable.map(n => n.name + (n.cached ? '（上次快照）' : '')).join('、')}`)
+      if (incomplete.length) warnings.push(`${incomplete.map(n => n.name).join('、')} 的列表未完整加载，请刷新或缩小查询范围`)
+      const text = warnings.join('。') || `统一工作区 · ${payload.workspace.nodes.length} 台设备 · 新内容默认保存在当前设备`
       if (banner.textContent !== text) banner.textContent = text
-      banner.classList.toggle('warning', unavailable.length > 0)
+      banner.classList.toggle('warning', warnings.length > 0)
     }
   }
   if (payload.discovery) state.tailscaleStatus = payload.discovery.tailscale || ''
@@ -631,7 +634,7 @@ async function api(path, options={}) {
     return res
   }
   const payload = await res.json()
-  acceptWorkspaceStatus(payload)
+  acceptWorkspaceStatus(payload, path)
   if (!res.ok || payload.code !== 0) {
     const err = new Error(payload.message || `HTTP ${res.status}`)
     err.status = res.status
@@ -652,7 +655,7 @@ async function apiPage(path) {
     throw new Error('需要访问密钥')
   }
   const payload = await res.json()
-  acceptWorkspaceStatus(payload)
+  acceptWorkspaceStatus(payload, path)
   if (!res.ok) throw new Error(payload.message || `HTTP ${res.status}`)
   return {items: payload.data || [], total: Number(res.headers.get('X-Total-Count') || 0)}
 }
@@ -660,8 +663,8 @@ async function apiPage(path) {
 async function apiCollection(path) {
   const u = new URL(path, location.origin)
   const items = []
-  for (let offset = 0; offset < 10000; offset += 500) {
-    u.searchParams.set('limit', '500'); u.searchParams.set('offset', String(offset))
+  while (true) {
+    u.searchParams.set('limit', '500'); u.searchParams.set('offset', String(items.length))
     const page = await apiPage(u.pathname + u.search)
     items.push(...page.items)
     if (!page.items.length || items.length >= page.total) break
@@ -877,6 +880,11 @@ function addPeerRow(peer={id:'', name:'', url:''}) {
 async function saveSettings() {
   const secret = $('#cfgAccessKey').value
   const protection = $('#cfgAccessKeyEnabled').checked
+  const lan = $('#cfgAllowLAN').checked
+  const activeLAN = state.config?.active_lan ?? state.config?.allow_lan
+  if (!protection && ((lan && !state.config?.allow_lan) || ((lan || activeLAN) && state.config?.access_key_enabled))) {
+    if (!await askConfirm('访问密钥关闭时，所有能连接到此服务的设备都能读写工作区和修改设置。网络范围的更改需要重启服务，关闭密钥会立即生效。', {title:'允许局域网免密访问？', confirmText:'允许免密访问', danger:true})) return
+  }
   if (protection && secret === '' && !state.config?.has_access_key) {
     toast('请先填写访问密钥，或关闭密钥保护', true)
     return
@@ -920,7 +928,7 @@ async function saveSettings() {
         sessionRemove('omnishare.accessKey')
       }
       $('#settingsDialog').close()
-      toast('设置已保存；网络设置需重启服务生效')
+      toast(config.network_restart_required ? '设置已保存，请重启服务使网络设置生效' : '设置已保存')
       await Promise.all([loadHealth(), loadDevices()])
     })
   } catch (err) {
@@ -1245,7 +1253,7 @@ async function loadNotes(strict=false, append=false, preserveWindow=false) {
   const tag = encodeURIComponent($('#noteTagFilter').value)
   const offset = append ? state.notes.length : 0
   const run = async () => {
-    const count = preserveWindow ? Math.max(PAGE_SIZE, Math.min(state.notes.length, 10000)) : PAGE_SIZE
+    const count = preserveWindow ? Math.max(PAGE_SIZE, state.notes.length) : PAGE_SIZE
     const page = {items:[],total:0}
     for (let start=0; start<count; start+=500) {
       const batch=await apiPage(appendFolderQuery(`/api/v1/notes?q=${q}&tag=${tag}&limit=${Math.min(500,count-start)}&offset=${offset+start}`, 'notes'))
@@ -1304,7 +1312,7 @@ function renderNotes() {
   listView('#notesList').innerHTML = state.notes.length ? state.notes.map(n => {
     const restricted = !n.content && !!n.content_redacted
     const restriction = n.is_burn_after_read ? '阅后即焚' : (n.max_read_count > 0 ? `剩余 ${Math.max(0, n.max_read_count - n.read_count)} 次` : '')
-    const mode = restricted ? 'plain' : (state.noteFormats.get(n.id) || (looksLikeMarkdown(n.content) ? 'rich' : 'plain'))
+    const mode = restricted || n.content_preview ? 'plain' : (state.noteFormats.get(n.id) || (looksLikeMarkdown(n.content) ? 'rich' : 'plain'))
     const isRich = mode === 'rich'
     return `
       <article class="card note-card" data-note-id="${escapeHTML(n.id)}">
@@ -1320,6 +1328,8 @@ function renderNotes() {
           <div class="note-actions">
             ${restricted
               ? '<button class="text-button read-note">读取</button><button class="text-button copy-note">读取并复制</button>'
+              : n.content_preview
+              ? '<button class="text-button read-note">查看全文</button><button class="text-button copy-note">复制全文</button>'
               : `<button class="text-button toggle-note-format" data-format="${isRich ? 'rich' : 'plain'}">${isRich ? '源码' : '富文本'}</button><button class="text-button copy-note">复制</button>`}
             <button class="text-button share-note">分享</button>
             <button class="text-button move-note">移动</button>
@@ -1328,7 +1338,7 @@ function renderNotes() {
             <button class="text-button danger delete-note">删除</button>
           </div>
         </div>
-        <div class="note-content${restricted ? ' restricted' : isRich ? ' rich-markdown' : ''}">${restricted ? `${uiIcon('lock')}<span>受限内容（${escapeHTML(restriction)}），主动读取才会计数。</span>` : isRich ? renderMarkdownSafe(n.content) : escapeHTML(n.content)}</div>
+        <div class="note-content${restricted ? ' restricted' : isRich ? ' rich-markdown' : ''}">${restricted ? `${uiIcon('lock')}<span>受限内容（${escapeHTML(restriction)}），主动读取才会计数。</span>` : isRich ? renderMarkdownSafe(n.content) : escapeHTML(n.content) + (n.content_preview ? '…' : '')}</div>
         ${(n.tags || []).length ? `<div class="tag-row">${(n.tags || []).map(t => `<span class="tag">#${escapeHTML(t)}</span>`).join('')}</div>` : ''}
       </article>
     `
@@ -1345,16 +1355,20 @@ function renderNotes() {
 async function getManagedNote(id) {
   const listed = state.notes.find(x => x.id === id)
   if (!listed) throw new Error('随手记不存在')
-  return listed.content_redacted ? api(`/api/v1/notes/${encodeURIComponent(id)}/manage`) : listed
+  return listed.content_redacted || listed.content_preview ? api(`/api/v1/notes/${encodeURIComponent(id)}/manage`) : listed
 }
 
-async function readRestrictedNote(id, copy=false, btn=null) {
+async function readNote(id, copy=false, btn=null) {
   const listed = state.notes.find(x => x.id === id)
   if (!listed) return
   if (listed.content_redacted && !await askConfirm(listed.is_burn_after_read ? '读取后该内容将被彻底销毁，是否继续？' : '本次读取会消耗一次可读次数，是否继续？', { title: '读取受限内容', confirmText: '继续读取', danger: !!listed.is_burn_after_read })) return
   try {
     await withButtonBusy(btn, '读取中…', async () => {
-      const note = listed.content_redacted ? await api(`/api/v1/notes/${encodeURIComponent(id)}`) : listed
+      const note = listed.content_redacted ? await api(`/api/v1/notes/${encodeURIComponent(id)}`) : await getManagedNote(id)
+      if (!listed.content_redacted && (note.is_burn_after_read || note.max_read_count > 0)) {
+        await loadNotes()
+        throw new Error('读取限制已更新，请确认后重新读取')
+      }
       if (copy) {
         await copyText(note.content)
         toast('已复制随手记内容')
@@ -1364,7 +1378,7 @@ async function readRestrictedNote(id, copy=false, btn=null) {
         $('#viewNoteDialog').showModal()
         toast('已打开随手记内容')
       }
-      await Promise.all([loadNotes(), loadDashboard()])
+      if (listed.content_redacted) await Promise.all([loadNotes(), loadDashboard()])
     })
   } catch (err) {
     toast(err.message, true)
@@ -1412,10 +1426,10 @@ function bindNoteEditor(dialog, button, save) {
     dialog.close()
   }
   const form = dialog.querySelector('form')
-  const submit = async () => {
+  const submit = async (asCopy = false) => {
     if (button.disabled || confirming) return
     const focus = document.activeElement
-    const result = save()
+    const result = save(asCopy)
     // The save handlers disable the button synchronously once validation passes.
     if (!button.disabled) return result
     form.inert = true
@@ -1430,6 +1444,7 @@ function bindNoteEditor(dialog, button, save) {
   for (const control of dialog.querySelectorAll('[data-note-dismiss]')) control.addEventListener('click', dismiss)
   form.addEventListener('submit', event => { event.preventDefault(); void submit() })
   button.addEventListener('click', () => void submit())
+  dialog.querySelector('#saveNoteCopyBtn')?.addEventListener('click', () => void submit(true))
   bindMarkdownSave(dialog, submit, true)
 }
 
@@ -1681,8 +1696,6 @@ async function confirmClipboardSend() {
       toast('剪贴板图片已加入传输队列')
     } else {
       const body = JSON.stringify({content:selection.text, tags:['剪贴板'], ttl_seconds:ttl})
-      // The API bounds the entire JSON body, including escaped control bytes.
-      if (new Blob([body]).size > 1024 * 1024) throw new Error('文本编码后超过请求上限，请改为文件上传')
       await api('/api/v1/notes', {method:'POST', headers:{'Content-Type':'application/json'}, body})
       resetClipboardPreview()
       $('#clipboardDialog').close()
@@ -1714,6 +1727,7 @@ async function openEditNote(id) {
   try {
     const n = await getManagedNote(id)
     state.editingNote = n
+    $('#saveNoteCopyBtn').classList.add('hidden')
     const source = $('#editNoteSource')
     source.textContent = n.source_node_name ? `来自 ${n.source_node_name}` : ''
     source.hidden = !source.textContent
@@ -1730,7 +1744,7 @@ async function openEditNote(id) {
   }
 }
 
-async function saveEditNote() {
+async function saveEditNote(asCopy = false) {
   const button = $('#saveEditNoteBtn')
   if (!state.editingNote || button.disabled) return
   const error = $('#editNoteError')
@@ -1745,17 +1759,28 @@ async function saveEditNote() {
   }
   try {
     await withButtonBusy(button, '保存中…', async () => {
-      await api(`/api/v1/notes/${encodeURIComponent(state.editingNote.id)}`, {
-        method: 'PUT',
+      const note = state.editingNote
+      if (asCopy) {
+        if (note.expires_at) {
+          payload.ttl_seconds = Math.floor((Date.parse(note.expires_at) - Date.now()) / 1000)
+          if (!(payload.ttl_seconds > 0)) throw new Error('原随手记已到期，无法保留原有效期')
+        }
+      } else {
+        payload.expected_updated_at = note.updated_at
+      }
+      await api(asCopy ? '/api/v1/notes' : `/api/v1/notes/${encodeURIComponent(note.id)}`, {
+        method: asCopy ? 'POST' : 'PUT',
         headers: {'Content-Type':'application/json'},
         body: JSON.stringify(payload)
       })
       $('#editNoteDialog').close()
-      toast('随手记已更新')
-      await Promise.all([loadNotes(), loadFolders('notes')])
+      toast(asCopy ? '已另存为本机副本' : '随手记已更新')
+      await Promise.all([loadNotes(), loadFolders('notes'), loadDashboard()])
     })
   } catch (err) {
-    error.textContent = err.message
+    if (err.status === 409) $('#saveNoteCopyBtn').classList.remove('hidden')
+    error.textContent = err.message.includes('unknown field "expected_updated_at"')
+      ? '来源设备版本较旧，请升级后再编辑。当前输入已保留。' : err.message
   }
 }
 
@@ -1765,7 +1790,7 @@ async function loadFiles(strict=false, append=false, preserveWindow=false) {
   const type = encodeURIComponent($('#fileType').value)
   const offset = append ? state.files.length : 0
   const run = async () => {
-    const count = preserveWindow ? Math.max(PAGE_SIZE, Math.min(state.files.length, 10000)) : PAGE_SIZE
+    const count = preserveWindow ? Math.max(PAGE_SIZE, state.files.length) : PAGE_SIZE
     const page = {items:[],total:0}
     for (let start=0; start<count; start+=500) {
       const batch=await apiPage(appendFolderQuery(`/api/v1/files?q=${q}&type=${type}&limit=${Math.min(500,count-start)}&offset=${offset+start}`, 'files'))
@@ -3173,7 +3198,7 @@ async function purgeTrash(type, id) {
   if (!await askConfirm(`永久删除「${item?.name || '所选记录'}」？${impact}`, { title: '永久删除', confirmText: '永久删除', danger: true })) return
   try {
     await api(`/api/v1/trash/${encodeURIComponent(type)}/${encodeURIComponent(id)}`, {method:'DELETE'})
-    toast('已彻底永久删除')
+    toast('已从工作区永久删除')
     await Promise.all([loadTrash(), loadDashboard()])
   } catch (err) {
     toast(err.message, true)
@@ -3262,19 +3287,16 @@ function renderNodeSecurity() {
   if (!summary || !state.config) return
   renderDiscoveryStatus()
   const protectedAccess = state.config.access_key_enabled ?? state.config.has_access_key
-  if (state.config.allow_lan === false) {
-    summary.textContent = protectedAccess ? '仅本机访问 · 访问密钥已启用' : '仅本机访问 · 未启用访问密钥'
-    return
-  }
-  summary.textContent = protectedAccess
-    ? '访问密钥已启用 · 绑定设备通过身份签名协作'
-    : '局域网免密访问 · 可在设置中开启密钥保护'
+  const lan = state.config.active_lan ?? state.config.allow_lan
+  const scope = lan ? (protectedAccess ? '局域网访问 · 访问密钥已启用' : '局域网免密访问 · 可在设置中开启密钥保护')
+    : (protectedAccess ? '仅本机访问 · 访问密钥已启用' : '仅本机访问 · 未启用访问密钥')
+  summary.textContent = scope + (state.config.network_restart_required ? ' · 网络更改待重启生效' : '')
 }
 
 function renderDiscoveryStatus() {
   const status = $('#tailscaleStatus')
   if (!status) return
-  if (state.config?.allow_lan === false) {
+  if ((state.config?.active_lan ?? state.config?.allow_lan) === false) {
     status.textContent = '仅本机访问，自动发现已关闭'
   } else {
     status.textContent = state.tailscaleStatus || '正在检测局域网与 Tailscale 连接…'
@@ -3408,7 +3430,7 @@ function renderDevices() {
     const primary = (d.is_local && addresses.includes(browserAddress) ? browserAddress : safeDeviceURL(d.url)) || addresses[0] || ''
     const shortAddress = primary ? new URL(primary).host : '暂无可用地址'
     const displayName = deviceDisplayName(d)
-    const shareable = d.is_local && state.config?.allow_lan !== false ? addresses.filter(address => {
+    const shareable = d.is_local && (state.config?.active_lan ?? state.config?.allow_lan) !== false ? addresses.filter(address => {
       const host = new URL(address).hostname
       return !isLoopbackHost(host) && host !== '0.0.0.0' && host !== '[::]'
     }) : []
@@ -3754,8 +3776,8 @@ function bindEvents() {
     const readBtn = e.target.closest('.read-note')
     const copyBtn = e.target.closest('.copy-note')
     const rawBtn = e.target.closest('.raw-note')
-    if (readBtn) await readRestrictedNote(id, false, readBtn)
-    else if (copyBtn) await readRestrictedNote(id, true, copyBtn)
+    if (readBtn) await readNote(id, false, readBtn)
+    else if (copyBtn) await readNote(id, true, copyBtn)
     else if (e.target.closest('.share-note')) openShare('note', id, n.content_redacted ? '受限随手记' : n.content.slice(0, 80))
     else if (e.target.closest('.move-note')) openMoveItemModal('notes', n)
     else if (e.target.closest('.edit-note')) await openEditNote(id)

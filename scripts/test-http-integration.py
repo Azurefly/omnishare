@@ -74,6 +74,9 @@ def run(binary):
 
         try:
             start()
+            config = data('GET', '/api/v1/config')
+            assert config['listen_address'] == '127.0.0.1' and not config['allow_lan']
+            assert not config['active_lan'] and not config['network_restart_required']
             assert request('GET', '/api/v1/notes')[0] == 200
             assert data('GET', '/api/v1/health')['storage'] == 'folder'
             assert not (root / 'data' / 'omnishare.db').exists()
@@ -103,7 +106,7 @@ def run(binary):
             stop()
             start()
             assert data('GET', '/api/v1/notes/' + original['id'] + '/manage')['content'] == original['content']
-            print(json.dumps({'result': 'passed', 'checks': ['token-free LAN first run', 'folder workspace startup', 'Chinese note creation', 'file upload and HTTP Range', 'encrypted v3 backup', 'wrong-password restore preserves state', 'encrypted restore round trip', 'single-instance lock', 'restart persistence']}, ensure_ascii=False))
+            print(json.dumps({'result': 'passed', 'checks': ['loopback-only first run', 'folder workspace startup', 'Chinese note creation', 'file upload and HTTP Range', 'encrypted v3 backup', 'wrong-password restore preserves state', 'encrypted restore round trip', 'single-instance lock', 'restart persistence']}, ensure_ascii=False))
         finally:
             stop()
             log.close()

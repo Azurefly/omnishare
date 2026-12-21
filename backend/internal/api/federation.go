@@ -402,9 +402,10 @@ func (s *Server) verifyPeerSignature(r *http.Request, p peerIdentity, clock func
 	}
 	body := []byte{}
 	if r.Body != nil {
-		body, err = io.ReadAll(io.LimitReader(r.Body, maxJSONBody+1))
+		limit := writingBodyLimit(r.Method, r.URL.Path)
+		body, err = io.ReadAll(io.LimitReader(r.Body, int64(limit)+1))
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		if err != nil || len(body) > maxJSONBody {
+		if err != nil || len(body) > limit {
 			return errInvalidPeerSignature
 		}
 	}

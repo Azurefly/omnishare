@@ -26,7 +26,7 @@ func main() {
 	port := flag.Int("port", 0, "HTTP port override")
 	dataDir := flag.String("data-dir", defaultDataDir(), "data directory")
 	name := flag.String("name", "", "node name override")
-	listenAddress := flag.String("listen", "", "listen address override (default: all IPv4 interfaces)")
+	listenAddress := flag.String("listen", "", "listen address override (new workspaces: 127.0.0.1)")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate file")
 	tlsKey := flag.String("tls-key", "", "TLS private key file")
 	noBrowser := flag.Bool("no-browser", false, "do not open the browser automatically")
@@ -282,6 +282,11 @@ func cleanupLoop(ctx context.Context, store storage.Backend, cfg *config.Manager
 			}
 			if err := server.PurgeExpiredFileTrash(current.TrashRetentionDays); err != nil {
 				log.Printf("purge expired trash: %v", err)
+			}
+			if folder, ok := store.(*storage.Store); ok {
+				if err := folder.PruneMarkdown(); err != nil {
+					log.Printf("prune Markdown: %v", err)
+				}
 			}
 		}
 	}

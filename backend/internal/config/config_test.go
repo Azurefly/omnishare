@@ -18,7 +18,7 @@ func TestLANDefaultsAndHashedSecretPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := m.Get()
-	if cfg.Port != 8081 || cfg.ListenAddress != "0.0.0.0" || !cfg.AllowLAN || m.HasAccessKey() || m.AccessKeyEnabled() {
+	if cfg.Port != 8081 || cfg.ListenAddress != "127.0.0.1" || cfg.AllowLAN || m.HasAccessKey() || m.AccessKeyEnabled() {
 		t.Fatalf("defaults=%+v", cfg)
 	}
 	secret := "0123456789abcdef-strong"

@@ -41,7 +41,7 @@ func TestWorkspaceInFlightListCannotRecacheBeforeMutation(t *testing.T) {
 	})
 	done := make(chan sourceResult, 1)
 	go func() {
-		done <- a.s.sourceData(context.Background(), httptest.NewRequest("GET", "/api/v1/notes?scope=all", nil), next, "notes", nil)
+		done <- a.s.sourceData(context.Background(), httptest.NewRequest("GET", "/api/v1/notes?scope=all", nil), next, "notes", nil, 0)
 	}()
 	<-entered
 	a.s.invalidateWorkspaceCache(a.cfg.Get().NodeID)

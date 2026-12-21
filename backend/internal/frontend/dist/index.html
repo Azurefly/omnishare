@@ -410,9 +410,9 @@
         <section class="settings-section" aria-labelledby="settingsSecurity">
           <div class="settings-section-head"><span class="section-number">02</span><div><h3 id="settingsSecurity">访问与网络</h3><p>控制谁可以连接。网络设置保存后需重启服务。</p></div></div>
           <div class="settings-grid">
-            <label class="switch-row full"><span>启用访问密钥保护</span><input id="cfgAccessKeyEnabled" type="checkbox" role="switch" /><small id="cfgAccessKeyWarning">默认关闭，局域网设备可直接使用。请勿暴露到公网。</small></label>
+            <label class="switch-row full"><span>启用访问密钥保护</span><input id="cfgAccessKeyEnabled" type="checkbox" role="switch" /><small id="cfgAccessKeyWarning">跨设备访问时建议启用密钥保护。</small></label>
             <label class="full hidden" id="cfgAccessKeyRow">访问密钥<input id="cfgAccessKey" type="password" autocomplete="new-password" placeholder="自行设置，无长度和字符类型要求" /><small>不限制长度或字符组合，密钥只保留在浏览器当前会话中，不写入设备链接。</small></label>
-            <label class="switch-row full"><span>允许局域网访问与自动发现</span><input id="cfgAllowLAN" type="checkbox" role="switch" /><small>新安装默认开启，同一局域网中的 OmniShare 节点会自动显示，无需密钥或手动配对。</small></label>
+            <label class="switch-row full"><span>允许局域网访问与自动发现</span><input id="cfgAllowLAN" type="checkbox" role="switch" /><small>新工作区仅本机可用。仅在可信网络开启，保存后重启服务生效。未启用密钥时，可连接的设备均可读写工作区。</small></label>
             <label class="full">监听地址<input id="cfgListenAddress" placeholder="0.0.0.0" /><small>127.0.0.1 仅供本机使用；0.0.0.0 监听全部 IPv4 网络接口。</small></label>
             <label class="full">公开基础地址<input id="cfgPublicBaseURL" type="url" placeholder="https://share.example.com:8081" /><small>用于生成分享链接；留空时仅接受可信 Host。</small></label>
             <label class="full">允许的跨域来源<input id="cfgAllowedOrigins" placeholder="https://app.example.com" /><small>默认不允许跨域。仅填写完整、可信的来源地址，多个地址用逗号分隔。</small></label>
@@ -569,6 +569,7 @@
         </details>
         <div class="modal-actions">
           <button type="button" data-note-dismiss class="button ghost">取消</button>
+          <button id="saveNoteCopyBtn" type="button" class="button secondary hidden">另存为本机副本</button>
           <button id="saveEditNoteBtn" type="button" class="button primary" title="Ctrl+S / ⌘S" aria-keyshortcuts="Control+S Meta+S">保存更新</button>
         </div>
       </div>

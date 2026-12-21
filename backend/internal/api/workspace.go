@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"omnishare/internal/model"
 )
 
 // Lists are federated once. A remote object has a stable, source-qualified ID;
@@ -174,7 +176,11 @@ func peerActionTimeout(method, path string) time.Duration {
 	return 18 * time.Second
 }
 
-func (s *Server) sourceData(ctx context.Context, r *http.Request, next http.Handler, resource string, p *peerBinding) sourceResult {
+func pagedSource(resource string) bool {
+	return resource == "notes" || resource == "files" || resource == "pads"
+}
+
+func (s *Server) sourceData(ctx context.Context, r *http.Request, next http.Handler, resource string, p *peerBinding, start int) sourceResult {
 	cfg := s.cfg.Get()
 	node := workspaceNode{ID: cfg.NodeID, Name: cfg.NodeName, Online: true, UpdatedAt: time.Now().UTC()}
 	if p != nil {
@@ -192,8 +198,16 @@ func (s *Server) sourceData(ctx context.Context, r *http.Request, next http.Hand
 	q.Del("scope")
 	q.Del("offset")
 	q.Del("limit")
+	pageSize := 500
+	paged := pagedSource(resource)
+	if paged {
+		q.Set("offset", strconv.Itoa(start))
+		pageSize = 200
+	}
+	if resource == "notes" {
+		q.Set("preview", "1")
+	}
 	key := node.ID + "/" + resource + "?" + q.Encode()
-	q.Set("limit", "500")
 	q.Set("scope", "local")
 	items := []json.RawMessage{}
 	var data json.RawMessage
@@ -201,7 +215,8 @@ func (s *Server) sourceData(ctx context.Context, r *http.Request, next http.Hand
 	sourceBytes := 0
 	var failure error
 	revoked := false
-	for offset := 0; offset < 10000; offset += 500 {
+	for offset := start; ; {
+		q.Set("limit", strconv.Itoa(pageSize))
 		q.Set("offset", strconv.Itoa(offset))
 		path := "/api/v1/" + resource + "?" + q.Encode()
 		var raw []byte
@@ -215,7 +230,11 @@ func (s *Server) sourceData(ctx context.Context, r *http.Request, next http.Hand
 			next.ServeHTTP(rec, req)
 			status, headers, raw = rec.code, rec.header, rec.body.Bytes()
 			if rec.overflow {
-				failure = errors.New("response is too large")
+				if paged && pageSize > 1 {
+					pageSize /= 2
+					continue
+				}
+				node.Truncated = true
 				break
 			}
 		} else {
@@ -227,8 +246,17 @@ func (s *Server) sourceData(ctx context.Context, r *http.Request, next http.Hand
 			status, headers = resp.StatusCode, resp.Header
 			raw, err = io.ReadAll(io.LimitReader(resp.Body, 16<<20+1))
 			resp.Body.Close()
-			if err != nil || len(raw) > 16<<20 {
-				failure = errors.New("response is too large")
+			if err != nil {
+				failure = err
+				break
+			}
+			if len(raw) > 16<<20 {
+				// Peers predating previews can send a full page of large notes.
+				if paged && pageSize > 1 {
+					pageSize /= 2
+					continue
+				}
+				node.Truncated = true
 				break
 			}
 		}
@@ -258,23 +286,44 @@ func (s *Server) sourceData(ctx context.Context, r *http.Request, next http.Hand
 			failure = errors.New("invalid device list")
 			break
 		}
+		reported, err := strconv.Atoi(headers.Get("X-Total-Count"))
+		if err != nil || reported < 0 {
+			reported = offset + len(page)
+		}
+		total = reported
+		if len(page) > 0 {
+			total = max(total, offset+len(page))
+		}
 		for _, item := range page {
+			if resource == "notes" && len(item) > notePreviewBytes {
+				// Limit legacy peer responses as well as current previews.
+				var n model.QuickNote
+				if err := json.Unmarshal(item, &n); err != nil {
+					failure = err
+					break
+				}
+				if len(n.Content) > notePreviewBytes {
+					previewNote(&n)
+					item, _ = json.Marshal(n)
+				}
+			}
 			if sourceBytes+len(item) > 4<<20 {
-				node.Truncated = true
+				node.Truncated = !paged || len(items) == 0
 				break
 			}
 			items = append(items, item)
 			sourceBytes += len(item)
 		}
-		if node.Truncated {
-			break
-		}
-		total, _ = strconv.Atoi(headers.Get("X-Total-Count"))
-		if total <= len(items) || len(page) == 0 {
-			break
-		}
-		if offset+500 >= 10000 {
+		if len(page) == 0 && offset < total {
 			node.Truncated = true
+		}
+		if paged || failure != nil || node.Truncated || total <= len(items) || len(page) == 0 {
+			break
+		}
+		offset += len(page)
+		if offset >= 10000 {
+			node.Truncated = true
+			break
 		}
 	}
 	if data == nil && failure == nil {
@@ -283,7 +332,7 @@ func (s *Server) sourceData(ctx context.Context, r *http.Request, next http.Hand
 			total = len(items)
 		}
 	}
-	if failure == nil && r.Method == "GET" && len(data) <= 4<<20 {
+	if failure == nil && !node.Truncated && r.Method == "GET" && len(data) <= 4<<20 {
 		s.peers.mu.Lock()
 		size := len(data)
 		for _, entry := range s.peers.cache {
@@ -328,6 +377,13 @@ func (s *Server) aggregateWorkspace(w http.ResponseWriter, r *http.Request, next
 	defer cancel()
 	peers := s.boundPeers()
 	results := make([]sourceResult, len(peers)+1)
+	offset, limit := pageBounds(r)
+	start := 0
+	if len(peers) == 0 && pagedSource(resource) {
+		// No cross-device ordering to resolve. Skip directly to this window.
+		start = offset
+		offset = 0
+	}
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
 	for i := range results {
@@ -347,83 +403,135 @@ func (s *Server) aggregateWorkspace(w http.ResponseWriter, r *http.Request, next
 			if i > 0 {
 				p = &peers[i-1]
 			}
-			results[i] = s.sourceData(ctx, r, next, resource, p)
+			results[i] = s.sourceData(ctx, r, next, resource, p, start)
 		}(i)
 	}
 	wg.Wait()
-	nodes := []workspaceNode{}
-	partial := false
-	all := []map[string]interface{}{}
-	stats := map[string]interface{}{}
-	for i, result := range results {
-		nodes = append(nodes, result.node)
-		if !result.node.Online || result.node.Truncated {
-			partial = true
-		}
-		if len(result.data) == 0 {
-			continue
-		}
-		if resource == "dashboard" || r.Method != "GET" {
-			var one map[string]interface{}
+	var data any
+	if resource == "dashboard" || r.Method != "GET" {
+		stats := map[string]float64{}
+		for _, result := range results {
+			var one map[string]any
 			if json.Unmarshal(result.data, &one) == nil {
 				for k, v := range one {
 					if n, ok := v.(float64); ok {
-						old, _ := stats[k].(float64)
-						stats[k] = old + n
+						stats[k] += n
 					}
 				}
 			}
-			continue
 		}
-		var list []map[string]interface{}
-		if json.Unmarshal(result.data, &list) != nil {
-			partial = true
-			continue
-		}
-		for _, item := range list {
-			tagItem(item, result.node, i > 0)
-			all = append(all, item)
-		}
-	}
-	var data interface{} = stats
-	if resource != "dashboard" && r.Method == "GET" {
-		sort.SliceStable(all, func(i, j int) bool {
-			a, b := all[i], all[j]
-			if resource == "notes" {
-				pa, _ := a["pinned"].(bool)
-				pb, _ := b["pinned"].(bool)
-				if pa != pb {
-					return pa
-				}
-			}
-			left, right := workspaceTimestamp(a, resource), workspaceTimestamp(b, resource)
-			if left.Equal(right) {
-				return stringField(a, "id")+stringField(a, "source_node_id") < stringField(b, "id")+stringField(b, "source_node_id")
-			}
-			return left.After(right)
-		})
-		total := len(all)
+		data = stats
+	} else {
+		page, total := s.mergeWorkspacePage(ctx, r, next, resource, peers, results, start, offset, limit)
 		w.Header().Set("X-Total-Count", strconv.Itoa(total))
-		limit := 100
-		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-		if offset < 0 {
-			offset = 0
-		}
-		if n, e := strconv.Atoi(r.URL.Query().Get("limit")); e == nil && n > 0 && n <= 500 {
-			limit = n
-		}
-		if offset > total {
-			offset = total
-		}
-		end := offset + limit
-		if end > total {
-			end = total
-		}
-		data = all[offset:end]
+		data = page
+	}
+	nodes := make([]workspaceNode, len(results))
+	partial := false
+	for i, result := range results {
+		nodes[i] = result.node
+		partial = partial || !result.node.Online || result.node.Truncated
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"code": 0, "message": "success", "data": data, "workspace": map[string]interface{}{"partial": partial, "nodes": nodes, "local_node_id": s.cfg.Get().NodeID}})
 }
+
+func workspaceBefore(a, b map[string]any, resource string) bool {
+	if resource == "notes" {
+		left, _ := a["pinned"].(bool)
+		right, _ := b["pinned"].(bool)
+		if left != right {
+			return left
+		}
+	}
+	left, right := workspaceTimestamp(a, resource), workspaceTimestamp(b, resource)
+	if left.Equal(right) {
+		return stringField(a, "id")+stringField(a, "source_node_id") < stringField(b, "id")+stringField(b, "source_node_id")
+	}
+	return left.After(right)
+}
+
+// The note, file and document lists are sorted at their source. Keep just one
+// page per device, and fetch a successor only when it can affect this window.
+func (s *Server) mergeWorkspacePage(ctx context.Context, r *http.Request, next http.Handler, resource string, peers []peerBinding, results []sourceResult, start, offset, limit int) ([]map[string]any, int) {
+	pages := make([][]map[string]any, len(results))
+	consumed := make([]int, len(results))
+	load := func(i int, result sourceResult) {
+		if len(result.data) == 0 {
+			return
+		}
+		var list []map[string]any
+		if json.Unmarshal(result.data, &list) != nil {
+			results[i].node.Truncated = true
+			return
+		}
+		for _, item := range list {
+			tagItem(item, result.node, i > 0)
+		}
+		sort.SliceStable(list, func(a, b int) bool { return workspaceBefore(list[a], list[b], resource) })
+		pages[i] = list
+	}
+	total := 0
+	for i, result := range results {
+		load(i, result)
+		consumed[i] = start
+		results[i].data = nil
+		if pagedSource(resource) {
+			total += result.total
+		} else {
+			total += len(pages[i])
+		}
+	}
+	page := make([]map[string]any, 0, limit)
+	if offset >= total {
+		return page, total
+	}
+	for len(page) < limit {
+		best := -1
+		for i, list := range pages {
+			if len(list) > 0 && (best < 0 || workspaceBefore(list[0], pages[best][0], resource)) {
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		if offset > 0 {
+			offset--
+		} else {
+			page = append(page, pages[best][0])
+		}
+		pages[best] = pages[best][1:]
+		consumed[best]++
+		result := &results[best]
+		if !pagedSource(resource) || len(page) == limit || len(pages[best]) > 0 || consumed[best] >= result.total || result.node.Truncated {
+			continue
+		}
+		if ctx.Err() != nil {
+			result.node.Truncated = true
+			continue
+		}
+		var peer *peerBinding
+		if best > 0 {
+			peer = &peers[best-1]
+		}
+		more := s.sourceData(ctx, r, next, resource, peer, consumed[best])
+		changed := result.total != more.total || more.node.Cached != result.node.Cached
+		if !more.node.Online || more.node.Truncated {
+			result.node = more.node
+		}
+		if changed {
+			result.node.Truncated = true
+			continue
+		}
+		load(best, more)
+		if len(pages[best]) == 0 {
+			result.node.Truncated = true
+		}
+	}
+	return page, total
+}
+
 func stringField(item map[string]interface{}, key string) string {
 	value, _ := item[key].(string)
 	return value
@@ -459,8 +567,9 @@ func (s *Server) proxyObject(w http.ResponseWriter, r *http.Request, id, path st
 	body := replacement
 	var err error
 	if body == nil && r.Body != nil {
-		body, err = io.ReadAll(io.LimitReader(r.Body, maxJSONBody+1))
-		if err != nil || len(body) > maxJSONBody {
+		limit := writingBodyLimit(r.Method, route)
+		body, err = io.ReadAll(io.LimitReader(r.Body, int64(limit)+1))
+		if err != nil || len(body) > limit {
 			respond(w, 413, 413, "request is too large", nil)
 			return
 		}
@@ -488,7 +597,8 @@ func (s *Server) proxyObject(w http.ResponseWriter, r *http.Request, id, path st
 	}
 	defer resp.Body.Close()
 	var packet map[string]interface{}
-	if json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&packet) != nil {
+	responseLimit := max(16<<20, writingBodyLimit(http.MethodPut, route))
+	if json.NewDecoder(io.LimitReader(resp.Body, int64(responseLimit))).Decode(&packet) != nil {
 		respond(w, 502, 502, "invalid peer response", nil)
 		return
 	}

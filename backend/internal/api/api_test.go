@@ -179,7 +179,7 @@ func TestNoteExpiryHeadAndCRUD(t *testing.T) {
 	if got.ReadCount != 1 {
 		t.Fatalf("head consumed read: %+v", got)
 	}
-	empty := request(t, h, "PUT", "/api/v1/notes/"+n.ID, strings.NewReader(`{"content":"","is_burn_after_read":true,"max_read_count":3}`), "", "application/json")
+	empty := request(t, h, "PUT", "/api/v1/notes/"+n.ID, strings.NewReader(`{"content":"","expected_updated_at":"`+n.UpdatedAt.Format(time.RFC3339Nano)+`","is_burn_after_read":true,"max_read_count":3}`), "", "application/json")
 	if empty.Code != 200 {
 		t.Fatalf("empty update=%d %s", empty.Code, empty.Body.String())
 	}
